@@ -254,6 +254,28 @@ func (dp *dittoPinger) WaitForResponse(ping pendingPing, timeout time.Duration, 
 }
 
 func (dp *dittoPinger) Ping(pingID uint64, timeout time.Duration, reset *resetter) {
+	if dp.client.SkipDittoPings {
+		// Backgrounded-tab replica: send NO periodic NOTIFY_DITTO_ACTIVITY at all.
+		// The ping's isActive flag is a routing signal with no good value for a
+		// headless bridge: true keeps re-suppressing the phone's notifications
+		// (rings/vibration) every minute, false revokes stream fan-out entirely.
+		// A real backgrounded web tab sends neither — it asserts active once on
+		// focus/load and then goes quiet, which keeps stream fan-out while the
+		// phone's ring-suppression decays. Connection liveness is covered by the
+		// receive idle read-deadline (~10s heartbeats, 30s deadline), and
+		// SetActiveSession-on-connect + reassert-on-reopen still run (unlike
+		// DontMarkActive, which skips those too).
+		return
+	}
+	if dp.client.DontMarkActive {
+		// Passive/background mode: skip the ditto-activity keepalive entirely so
+		// we never assert active presence. The long-poll receive loop
+		// self-maintains and keeps delivering messages (a backgrounded web tab
+		// likewise sends no activity pings); auth-expiry is still caught via
+		// ListenFatalError on the long-poll. The Loop's periodic data-receive
+		// check remains as a slow-path recovery.
+		return
+	}
 	pl := &dp.client.phone
 	pl.lock.Lock()
 	if time.Since(pl.lastPingTime) < minPingInterval {
@@ -283,6 +305,21 @@ func (dp *dittoPinger) Ping(pingID uint64, timeout time.Duration, reset *resette
 			Error:      fmt.Errorf("failed to notify ditto activity: %w", err),
 			ErrorCount: sendFails,
 		})
+		return
+	}
+	if dp.client.ReportInactive {
+		// We just reported isActive=false. The server never acks "inactive"
+		// pings (confirmed experimentally), so waiting would always time out and
+		// wrongly fire PhoneNotResponding and recovery, starving the
+		// isActive=false signal. Fire-and-forget: drain any late response, and
+		// rely on the long-poll idle deadline for connection health.
+		go func() {
+			select {
+			case <-pingChan:
+			case <-time.After(defaultPingTimeout):
+			}
+			dp.client.sessionHandler.cancelResponse(requestID, pingChan)
+		}()
 		return
 	}
 	go dp.WaitForResponse(pendingPing{

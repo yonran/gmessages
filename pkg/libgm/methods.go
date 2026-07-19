@@ -156,10 +156,17 @@ func (c *Client) IsBugleDefault(ctx context.Context) (*gmproto.IsBugleDefaultRes
 	return typedResponse[*gmproto.IsBugleDefaultResponse](c.getSessionHandler().sendMessage(ctx, actionType, nil))
 }
 
+// Field 2 ("success") is really the web client's isActive/foreground flag:
+// the real messages.google.com/web client reports isActive=true only while its
+// tab is focused and isActive=false when backgrounded, at which point Google
+// resumes delivering notifications to the phone. libgm has always hard-coded
+// true, which keeps the session perpetually "active" and suppresses the phone.
+// When ReportInactive is set, report false so the phone keeps notifying while
+// the bridge still receives over the long-poll.
 func (c *Client) notifyDittoActivity(ctx context.Context) (chan *IncomingRPCMessage, string, error) {
 	return c.getSessionHandler().sendAsyncMessageWithID(ctx, SendMessageParams{
 		Action: gmproto.ActionType_NOTIFY_DITTO_ACTIVITY,
-		Data:   &gmproto.NotifyDittoActivityRequest{Success: true},
+		Data:   &gmproto.NotifyDittoActivityRequest{Success: !c.ReportInactive},
 	})
 }
 
