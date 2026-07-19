@@ -37,6 +37,13 @@ const reconnectAfterTimeouts = 3
 // reopening it counts as a gap where events may have been missed.
 const longPollGapCatchUp = 1 * time.Minute
 
+// receiveIdleTimeout bounds how long the foreground ReceiveMessages long-poll may
+// go without any frame before it is treated as dead and reconnected. A healthy
+// stream emits a server heartbeat every ~10s (measured), so this is 3 missed
+// heartbeats — long enough to avoid false positives, short enough to recover a
+// silent stall quickly.
+const receiveIdleTimeout = 30 * time.Second
+
 var pingIDCounter atomic.Uint64
 
 // phoneLiveness tracks whether the phone (for this bridge client) is responding
@@ -630,6 +637,10 @@ func (c *Client) readLongPoll(log *zerolog.Logger, rc io.ReadCloser, background 
 	}
 	var closeIn *time.Timer
 	receivedEvents := false
+	idleTimeout := receiveIdleTimeout
+	if c.ReceiveIdleTimeout > 0 {
+		idleTimeout = c.ReceiveIdleTimeout
+	}
 	onRead := func() {
 		if background {
 			if receivedEvents {
@@ -638,7 +649,10 @@ func (c *Client) readLongPoll(log *zerolog.Logger, rc io.ReadCloser, background 
 				closeIn.Reset(5 * time.Second)
 			}
 		} else {
-			closeIn.Reset(1 * time.Minute)
+			// Foreground: a healthy ReceiveMessages stream emits a server
+			// heartbeat every ~10s, so any frame (data or heartbeat) rearms the
+			// idle deadline. See the timer setup below.
+			closeIn.Reset(idleTimeout)
 		}
 	}
 	streamEnded := make(chan struct{})
@@ -654,7 +668,10 @@ func (c *Client) readLongPoll(log *zerolog.Logger, rc io.ReadCloser, background 
 			}
 		}()
 	} else {
-		closeIn = time.NewTimer(1 * time.Minute)
+		// Foreground dead-stream detector: a healthy stream heartbeats every ~10s,
+		// so no frame within idleTimeout (default 30s, 3 missed heartbeats) means a
+		// silent half-open connection; cancel it so the poll loop reconnects.
+		closeIn = time.NewTimer(idleTimeout)
 		go func() {
 			select {
 			case <-closeIn.C:
